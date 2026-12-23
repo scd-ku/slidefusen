@@ -197,14 +197,29 @@ function scdPlace(parent, child) {
   placed.flipH = x !== !!placed.flipH;
   placed.flipV = y !== !!placed.flipV;
   placed.worldAngle = (parent.worldAngle ?? parent.rot ?? 0) + (placed.rot || 0);
+  placed.groupReversed = !!parent.groupReversed || x || y ||
+    Math.abs(Math.abs((parent.rot || 0) % 360) - 180) < .01;
   return placed;
 }
 
 function scdText(shape, options) {
   const body = shape.text;
-  const angle = (body.textAngle || 0) - (body.upright ? (shape.worldAngle ?? shape.rot ?? 0) : 0);
-  const markup = xh(body, shape.w, shape.h, options);
-  return angle ? `<g transform="rotate(${k(angle)} ${k(shape.w/2)} ${k(shape.h/2)})">${markup}</g>` : markup;
+  const world = shape.worldAngle ?? shape.rot ?? 0;
+  const halfTurn = Math.abs(Math.abs(world % 360)-180) < .01;
+  const reverse = halfTurn && (shape.groupReversed || shape.flipH || shape.flipV);
+  const base = body.upright ? -world : reverse && !body.textAngle && !body.vert ? 180 : 0;
+  const fmt = body.blockFormat;
+  const angle = (body.textAngle || 0) + base + (fmt?.turn ? 180 : 0);
+  const markup = xh(fmt ? {...body, pageFormat:fmt} : body, shape.w, shape.h, options);
+  const transforms = [];
+  if (fmt?.dx || fmt?.dy) {
+    // The adjustment sliders use screen axes, including inside rotated groups.
+    const r = world * Math.PI/180, c = Math.cos(r), s = Math.sin(r);
+    transforms.push(`translate(${k(c*fmt.dx+s*fmt.dy)} ${k(c*fmt.dy-s*fmt.dx)})`);
+  }
+  if (angle) transforms.push(`rotate(${k(angle)} ${k(shape.w/2)} ${k(shape.h/2)})`);
+  const label = Number.isSafeInteger(body.labelId) ? ` data-scd-label="${body.labelId}"` : "";
+  return `<g${label} transform="${transforms.join(" ") || "translate(0 0)"}">${markup}</g>`;
 }
 
 // DrawingML measures angles in 1/60000 degrees from the positive x axis.
