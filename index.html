@@ -82,6 +82,20 @@ body { user-select: none; }
   transform: scale(var(--slide-zoom, 1));
   transition: transform .08s linear;
 }
+#deckActions { display: grid; gap: 4px; }
+#textSettings {
+  position: fixed; bottom: calc(var(--frame-bottom) + 6px);
+  left: 12px; z-index: 55; padding: 14px; width: min(290px, 95vw);
+  color: white; background: #0f1e2bf7; border: 1px solid #617386;
+  border-radius: 14px; box-shadow: 0 8px 30px #0006; font-size: 13px;
+}
+#textSettings label { display: flex; gap: 8px; margin: 14px 0; align-items: center; }
+#textSettings input { width: auto; padding: 0; margin: 0; accent-color: #57b8ff; }
+#textSettings input[type=range] { min-width: 0; flex: 1; }
+#textSettings output { width: 38px; text-align: right; font-variant-numeric: tabular-nums; }
+#textSettings div { display: flex; justify-content: space-between; }
+#textSettings button { font-size: 12px; padding: 7px 11px; }
+body.stickyOnly #textSettings, body.controlsOnly #textSettings { display: none; }
 #counter small { display: block; margin-top: 3px; font-size: 11px; color: #9bdcff; }
 #startGuide {
   position: absolute;
@@ -1421,7 +1435,10 @@ body.studentResizing {
       </div>
 
       <div id="bottomCenter">
-        <button id="changeSource" hidden>教材を変更</button>
+        <div id="deckActions">
+          <button id="changeSource" hidden>教材を変更</button>
+          <button id="adjustText" aria-expanded="false" aria-controls="textSettings" hidden>文字調整</button>
+        </div>
         <div id="liveTools" hidden>
           <span>取り込み中 ・ PowerPoint側で操作</span>
           <div>
@@ -1442,6 +1459,13 @@ body.studentResizing {
     </div>
   </footer>
 
+  <section id="textSettings" hidden aria-label="スライドの文字調整">
+    <strong id="adjustPage"></strong>
+    <label>文字サイズ<input id="fontPercent" type="range" min="65" max="125" value="100"><output for="fontPercent" id="fontValue"></output></label>
+    <label>行間<input id="linePercent" type="range" min="75" max="150" value="100"><output for="linePercent" id="lineValue"></output></label>
+    <label><input type="checkbox" id="fitText" checked> 枠に収まるよう自動縮小</label>
+    <div><button id="resetText">初期値に戻す</button> <button id="closeText" class="primary">閉じる</button></div>
+  </section>
   <div id="danmakuLayer"></div>
   <canvas id="drawCanvas"></canvas>
   <input id="deckInput" type="file" accept=".pptx,.ppsx" hidden>
@@ -1849,6 +1873,10 @@ function setupSlideEvents() {
   });
 
   window.addEventListener("keydown", e => {
+    if (e.key === "Escape" && !sourceEl("textSettings").hidden) {
+      showTextControls(false);
+      return;
+    }
     const tag = e.target.tagName;
     if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT" || (tag === "BUTTON" && e.key === " ")) return;
 
@@ -1897,7 +1925,49 @@ function slideNotice(message, delay = 3500) {
   if (delay) noticeTimer = setTimeout(() => slideNotice("", 0), delay);
 }
 
+function showTextControls(open) {
+  sourceEl("textSettings").hidden = !open;
+  sourceEl("adjustText").setAttribute("aria-expanded", String(open));
+  if (!open) return;
+  const settings = slides[slideIndex].format;
+  sourceEl("adjustPage").textContent = "文字調整 ・ " + (slideIndex+1) + "枚目のみ";
+  sourceEl("fontPercent").value = settings?.size ?? 100;
+  sourceEl("linePercent").value = settings?.line ?? 100;
+  sourceEl("fitText").checked = settings?.fit ?? true;
+  sourceEl("fontValue").textContent = sourceEl("fontPercent").value + "%";
+  sourceEl("lineValue").textContent = sourceEl("linePercent").value + "%";
+}
+
+function setPageFormat(reset = false) {
+  if (!deck) return;
+  const format = slides[slideIndex].format = reset ? null : {
+    size: Number(sourceEl("fontPercent").value),
+    line: Number(sourceEl("linePercent").value),
+    fit: sourceEl("fitText").checked
+  };
+  function apply(elements) {
+    for (const item of elements) {
+      if (item.kind === "group") apply(item.children);
+      if (item.kind === "shape" && item.text) item.text = {...item.text, pageFormat:format};
+    }
+  }
+  apply(deck.view.slide.elements);
+  deck.view.refresh();
+  lastSyncedSlideKey = "";
+  updateDeck({ type:"format" });
+}
+
 function setupSources() {
+  sourceEl("adjustText").onclick = () => {
+    if (!deck || !els.startGuide.hidden) return;
+    if (!showSlidePane) { showSlidePane = true; applyViewMode(); }
+    showTextControls(sourceEl("textSettings").hidden);
+  };
+  sourceEl("closeText").onclick = () => showTextControls(false);
+  sourceEl("resetText").onclick = () => setPageFormat(true);
+  for (const id of ["fontPercent", "linePercent", "fitText"]) {
+    sourceEl(id).oninput = () => setPageFormat();
+  }
   const input = sourceEl("deckInput");
   sourceEl("openDeck").onclick = () => input.click();
   input.onchange = () => {
@@ -1911,6 +1981,7 @@ function setupSources() {
       clearTimeout(deck.advanceTimer);
       deck.mount.querySelectorAll("video,audio").forEach(media => media.pause());
     }
+    showTextControls(false);
     els.startGuide.hidden = false;
     sourceEl("closeChoices").hidden = false;
     sourceEl("openDeck").focus();
@@ -1933,6 +2004,9 @@ function setPresentationControls() {
   sourceEl("prevBtn").disabled = !slides.length || (slideIndex === 0 && !deck?.view.animationDone);
   sourceEl("nextBtn").disabled = !slides.length || (slideIndex === slides.length - 1 && !deck?.view.hasPendingAnimation);
   sourceEl("changeSource").hidden = !slides.length;
+  sourceEl("adjustText").hidden = !deck;
+  if (!deck) showTextControls(false);
+  else if (!sourceEl("textSettings").hidden) showTextControls(true);
   sourceEl("closeChoices").hidden = !slides.length;
   sourceEl("liveTools").hidden = !live;
   els.liveSlide.style.display = live ? "block" : "none";
@@ -1961,6 +2035,7 @@ function releaseSlides() {
     deck.presentation.dispose?.();
   }
   deck = null;
+  showTextControls(false);
   for (const slide of slides) if (slide.url?.startsWith("blob:")) URL.revokeObjectURL(slide.url);
   slides = [];
   slideIndex = 0;
@@ -2003,6 +2078,18 @@ function preparePresentation(presentation) {
   presentation.slides.forEach((slide, page) => {
     if (slide.hidden) return;
     adaptText(slide.elements);
+    // A partially off-page text box can be wider than the slide. Keep its
+    // drawing in place and fit the text inside the visible part only.
+    for (const shape of slide.elements) {
+      if (shape.kind !== "shape" || !shape.text || shape.rot || shape.text.vert) continue;
+      const {x,y,w,h} = shape;
+      const [top,right,bottom,left] = shape.text.insets;
+      const safe = [Math.max(top, -y), Math.max(right, x+w-presentation.width),
+                    Math.max(bottom, y+h-presentation.height), Math.max(left, -x)];
+      if (w-safe[1]-safe[3] >= w/2 && h-safe[0]-safe[2] >= h/2) {
+        shape.text = {...shape.text, insets:safe};
+      }
+    }
     pages.push({ page, name: "PowerPoint " + (page + 1) });
   });
   return pages;
@@ -2017,7 +2104,7 @@ async function openDeck(file) {
   let presentation, view;
   setSourceBusy(true, "PowerPointの表示機能を準備中…");
   try {
-    const { parse, Viewer, slideToPng } = await import("./powerpoint.js");
+    const { parse, Viewer, slideToPng } = await import("./powerpoint.js?v=layout-2");
     if (version !== sourceVersion) return;
     setSourceBusy(true, "スライドとフォントを読み込み中…");
     presentation = await parse(await file.arrayBuffer());
@@ -2103,7 +2190,7 @@ function updateDeck(change) {
       await Promise.allSettled(effects.map(effect => effect.finished));
       if (cursor !== slideSyncToken || deck?.view !== view || room !== currentRoomId) return;
       syncCurrentSlideToRoom().catch(() => slideNotice("生徒用の画像を送れませんでした。"));
-    }, 100);
+    }, change.type === "format" ? 500 : 100);
   }
   const ms = view.slide.transition?.advanceAfterMs;
   if (Number.isFinite(ms) && ms >= 0 && !view.hasPendingAnimation && index + 1 < slides.length) {
