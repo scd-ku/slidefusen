@@ -70,6 +70,19 @@ body { user-select: none; }
   transition: transform 0.08s linear;
 }
 
+.pptStage {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  overflow: hidden;
+  color: #000;
+  line-height: normal;
+  transform-origin: center;
+  transform: scale(var(--slide-zoom, 1));
+  transition: transform .08s linear;
+}
+#counter small { display: block; margin-top: 3px; font-size: 11px; color: #9bdcff; }
 #startGuide {
   position: absolute;
   inset: 0;
@@ -1306,16 +1319,16 @@ body.studentResizing {
     <div id="startGuide">
       <div id="sourceChoices">
         <h1>Slide Overlay Fusen</h1>
-        <button id="openDeck" class="source">PowerPointを開く
-          <small>.pptx / .ppsx を選択し、この画面でページ送り。授業中は表示したページを生徒にも自動で送ります。</small>
+        <button id="openDeck" class="source">PowerPointファイルを開く
+          <small>.pptx / .ppsx を直接再生。画面クリックや → キーで効果を順に再生し、ページを進めます。生徒には各段階の静止画を送ります。</small>
         </button>
-        <button id="startShow" class="source">スライドショーを取り込む
-          <small>PowerPointでスライドショーをウィンドウ表示し、そのウィンドウを選択します。アニメーションや動画を使うときはこちら。生徒への静止画送信は手動です。</small>
+        <button id="startShow" class="source">PowerPointの画面を取り込む
+          <small>表示や効果を忠実に再現したい場合はこちら。PowerPointでスライドショーをウィンドウ表示し、その画面を選択します。生徒への静止画送信は手動です。</small>
         </button>
         <button id="loadStartBtn">画像を開く</button>
         <button id="closeChoices" hidden>戻る</button>
         <p id="sourceInfo" role="status"></p>
-        <small>ファイルを直接開くと、フォントや配置が変わる場合があります。コメントはスライドの上に流れ、右側に付箋として残ります。</small>
+        <small>直接再生では、端末にないフォントや一部の効果がPowerPointと異なる場合があります。再生中は「教材を変更」で切り替えられます。</small>
       </div>
     </div>
     <div id="slideNotice" role="status"></div>
@@ -1839,7 +1852,7 @@ function setupSlideEvents() {
     const tag = e.target.tagName;
     if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT" || (tag === "BUTTON" && e.key === " ")) return;
 
-    if (isPostMode) return;
+    if (isPostMode || e.defaultPrevented || els.qrModal?.classList.contains("active") || tag === "VIDEO" || tag === "AUDIO") return;
     if (!els.startGuide.hidden) {
       if (e.key === "Escape" && slides.length) closeSources();
       return;
@@ -1875,7 +1888,7 @@ let deck = null;
 let liveStream = null;
 let frameRoom = null;
 let sourceVersion = 0;
-let turning = false;
+
 let noticeTimer;
 
 function slideNotice(message, delay = 3500) {
@@ -1894,6 +1907,10 @@ function setupSources() {
   };
   sourceEl("changeSource").onclick = () => {
     if (!showSlidePane) { showSlidePane = true; applyViewMode(); }
+    if (deck) {
+      clearTimeout(deck.advanceTimer);
+      deck.mount.querySelectorAll("video,audio").forEach(media => media.pause());
+    }
     els.startGuide.hidden = false;
     sourceEl("closeChoices").hidden = false;
     sourceEl("openDeck").focus();
@@ -1913,8 +1930,8 @@ function setupSources() {
 function setPresentationControls() {
   const live = Boolean(liveStream);
   for (const id of ["prevBtn", "counter", "nextBtn"]) sourceEl(id).hidden = live;
-  sourceEl("prevBtn").disabled = !slides.length || slideIndex === 0;
-  sourceEl("nextBtn").disabled = !slides.length || slideIndex === slides.length - 1;
+  sourceEl("prevBtn").disabled = !slides.length || (slideIndex === 0 && !deck?.view.animationDone);
+  sourceEl("nextBtn").disabled = !slides.length || (slideIndex === slides.length - 1 && !deck?.view.hasPendingAnimation);
   sourceEl("changeSource").hidden = !slides.length;
   sourceEl("closeChoices").hidden = !slides.length;
   sourceEl("liveTools").hidden = !live;
@@ -1936,7 +1953,13 @@ function closeSources() {
 function releaseSlides() {
   ++slideSyncToken;
   lastSyncedSlideKey = "";
-  deck?.destroy();
+  if (deck) {
+    clearTimeout(deck.syncTimer);
+    clearTimeout(deck.advanceTimer);
+    deck.view.destroy();
+    deck.mount.remove();
+    deck.presentation.dispose?.();
+  }
   deck = null;
   for (const slide of slides) if (slide.url?.startsWith("blob:")) URL.revokeObjectURL(slide.url);
   slides = [];
@@ -1956,14 +1979,33 @@ function loadFiles(files) {
   showSlide();
 }
 
-async function renderPage(renderer, page) {
-  const canvas = document.createElement("canvas");
-  const {cx, cy} = renderer.slideSize;
-  if (!(cx > 0 && cy > 0)) throw new Error("Invalid page size");
-  await renderer.renderSlide(page, canvas, Math.min(1920, Math.round(1920 * cx / cy)));
-  const url = canvas.toDataURL("image/jpeg", .95);
-  if (url === "data:,") throw new Error("Empty slide");
-  return url;
+// 元のページ番号は内部リンクの解決に使い、生徒には表示対象だけを数えて送る。
+function preparePresentation(presentation) {
+  const pages = [];
+  const aliases = {
+    "游明朝": "Yu Mincho", "游ゴシック": "Yu Gothic", "メイリオ": "Meiryo",
+    "ＭＳ 明朝": "MS Mincho", "ＭＳ ゴシック": "MS Gothic"
+  };
+  // 日本語の指定を優先。Windows専用の書体がないMacでは明朝とゴシックを区別する。
+  const visited = new WeakSet();
+  function adaptText(obj) {
+    if (!obj || typeof obj !== "object" || ArrayBuffer.isView(obj) || visited.has(obj)) return;
+    visited.add(obj);
+    if (typeof obj.text === "string" && Array.isArray(obj.fonts)) {
+      const serif = obj.fonts.some(f => /明朝|mincho|明體|教科書|リュウミン/i.test(f));
+      const fallback = serif ? ["Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP"]
+                             : ["Hiragino Sans", "Yu Gothic", "Noto Sans CJK JP"];
+      obj.fonts = [...new Set([...obj.fonts.flatMap(f => Object.hasOwn(aliases, f) ? [f, aliases[f]] : [f]), ...fallback])];
+      return;
+    }
+    for (const child of Object.values(obj)) adaptText(child);
+  }
+  presentation.slides.forEach((slide, page) => {
+    if (slide.hidden) return;
+    adaptText(slide.elements);
+    pages.push({ page, name: "PowerPoint " + (page + 1) });
+  });
+  return pages;
 }
 
 async function openDeck(file) {
@@ -1972,75 +2014,128 @@ async function openDeck(file) {
     return;
   }
   const version = ++sourceVersion;
-  let renderer;
+  let presentation, view;
   setSourceBusy(true, "PowerPointの表示機能を準備中…");
   try {
-    const { PptxRenderer } = await import("./pptx-renderer.js");
+    const { parse, Viewer, slideToPng } = await import("./powerpoint.js");
     if (version !== sourceVersion) return;
-    renderer = new PptxRenderer();
-    setSourceBusy(true, "スライドを読み込み中…");
-    await renderer.load(file);
+    setSourceBusy(true, "スライドとフォントを読み込み中…");
+    presentation = await parse(await file.arrayBuffer());
     if (version !== sourceVersion) return;
-    const pages = [];
-    // 4.1.5 の slidePaths は非表示ページも含む。スライドの show 属性を確認して除外。
-    const parser = new DOMParser();
-    for (const [page, path] of renderer.slidePaths.entries()) {
-      const xml = parser.parseFromString(renderer._readText(path), "application/xml");
-      if (xml.documentElement.localName !== "sld") throw new Error("Invalid slide XML");
-      if (/^(0|false|off)$/i.test(xml.documentElement.getAttribute("show"))) continue;
-      pages.push({ page, name: "PowerPoint " + (page + 1) });
-    }
+    const pages = preparePresentation(presentation);
     if (!pages.length) {
       setSourceBusy(false, "表示できるスライドがありません。非表示の設定を確認してください。");
       return;
     }
-    setSourceBusy(true, "1枚目を表示中…");
-    pages[0].url = await renderPage(renderer, pages[0].page);
-    if (version !== sourceVersion) return;
+    const mount = document.createElement("div");
+    mount.className = "pptStage";
+    view = new Viewer(mount, presentation, {
+      index: pages[0].page, animate: true, skipHidden: true, media: "player"
+    });
+    // 内部リンクから非表示スライドが授業に送られることも防ぐ。
+    const guardLink = e => {
+      const link = e.target.closest("[data-slide]");
+      if (!link) return;
+      const target = view.state.resolveLink("slide:" + link.getAttribute("data-slide"));
+      if (presentation.slides[target]?.hidden) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        slideNotice("非表示スライドへのリンクです。");
+      }
+    };
+    mount.addEventListener("click", guardLink, true);
+    mount.addEventListener("keydown", guardLink, true);
+    mount.addEventListener("click", e => {
+      if (!e.defaultPrevented && !e.target.closest("a,video,audio,[data-slide],[data-media-toggle]")) nextSlide();
+    });
+    mount.addEventListener("web-ppt-playback-error", () => slideNotice("一部の効果を再生できません。「教材を変更」からPowerPointの画面を取り込めます。"));
     releaseSlides();
-    deck = renderer;
-    renderer = null;
     slides = pages;
+    deck = { view, mount, presentation, slideToPng };
+    els.stage.appendChild(mount);
+    view.state.subscribe(change => {
+      if (deck?.view === view && change.type !== "zoom") updateDeck(change);
+    });
     setSourceBusy(false);
-    showSlide();
+    els.startGuide.hidden = true;
+    updateDeck({ type: "slide", previous: -1 });
   } catch (error) {
     if (version !== sourceVersion) return;
     console.error("PowerPoint load", error);
-    setSourceBusy(false, renderer
-      ? "このファイルを開けません。PowerPointで再生して「スライドショーを取り込む」をお試しください。"
-      : "表示機能を取得できません。ネット接続を確認するか「スライドショーを取り込む」をお試しください。");
+    setSourceBusy(false, "ファイルを開けません。PowerPointでスライドショーを開始し「PowerPointの画面を取り込む」をお試しください。");
   } finally {
-    renderer?.destroy();
+    if (!view || deck?.view !== view) {
+      view?.destroy();
+      presentation?.dispose?.();
+    }
   }
 }
 
-async function turnPage(step) {
-  const next = slideIndex + step;
-  if (turning || !slides[next] || !els.startGuide.hidden) return;
-  const currentDeck = deck;
-  turning = true;
-  sourceEl("changeSource").disabled = true;
-  try {
-    if (currentDeck && !slides[next].url) {
-      slideNotice("スライドを表示中…", 0);
-      slides[next].url = await renderPage(currentDeck, slides[next].page);
-      slideNotice("");
-      for (const [i, slide] of slides.entries()) {
-        if (Math.abs(next - i) > 1) {
-          delete slide.url;
-          delete slide.studentPreview;
-        }
-      }
+function updateDeck(change) {
+  const {view, mount} = deck;
+  const index = slides.findIndex(s => s.page === view.index);
+  if (index < 0) return;
+  slideIndex = index;
+  if (change.type === "slide") {
+    resetSlideZoom();
+    const first = view.slide.animations?.[0];
+    if (first && ["withPrev", "afterPrev"].includes(first.trigger) && !view.animationDone && view.hasPendingAnimation) {
+      view.playNextAnimation();
+      return;
     }
-    slideIndex = next;
-    showSlide();
-  } catch (error) {
-    console.error("Slide render", error);
-    slideNotice("このページを表示できません。教材を変更してスライドショーを取り込んでください。");
-  } finally {
-    turning = false;
-    sourceEl("changeSource").disabled = false;
   }
+  setPresentationControls();
+  els.counter.textContent = (index + 1) + " / " + slides.length;
+  if (view.animationTotal) {
+    const step = document.createElement("small");
+    step.textContent = "効果 " + view.animationDone + " / " + view.animationTotal;
+    els.counter.appendChild(step);
+  }
+  ++slideSyncToken;
+  clearTimeout(deck.syncTimer);
+  clearTimeout(deck.advanceTimer);
+  if (isTeacher && currentRoomId) {
+    const room = currentRoomId;
+    // 効果の途中や連打で、古い段階の画像を送信しない。
+    deck.syncTimer = setTimeout(async () => {
+      const cursor = slideSyncToken;
+      const effects = mount.getAnimations?.({subtree:true}) || [];
+      await Promise.allSettled(effects.map(effect => effect.finished));
+      if (cursor !== slideSyncToken || deck?.view !== view || room !== currentRoomId) return;
+      syncCurrentSlideToRoom().catch(() => slideNotice("生徒用の画像を送れませんでした。"));
+    }, 100);
+  }
+  const ms = view.slide.transition?.advanceAfterMs;
+  if (Number.isFinite(ms) && ms >= 0 && !view.hasPendingAnimation && index + 1 < slides.length) {
+    deck.advanceTimer = setTimeout(() => {
+      if (deck?.view === view && showSlidePane && els.startGuide.hidden) nextSlide();
+    }, Math.max(100, ms));
+  }
+}
+
+async function deckPreview() {
+  const {presentation, view, slideToPng} = deck;
+  const scale = Math.min(2, 1280 / presentation.width, 720 / presentation.height);
+  const hiddenElements = [...view.state.hiddenElementIds];
+  const blob = await slideToPng(presentation, view.slide, scale, {hiddenElements});
+  const url = URL.createObjectURL(blob);
+  try { return await makeStudentSlidePreview({ url }); }
+  finally { URL.revokeObjectURL(url); }
+}
+
+function turnPage(step) {
+  if (!els.startGuide.hidden || !slides.length) return;
+  if (deck) {
+    try { step > 0 ? deck.view.next() : deck.view.prev(); }
+    catch (error) {
+      console.error("Playback", error);
+      slideNotice("再生できない効果です。「教材を変更」からPowerPointの画面を取り込めます。");
+    }
+    return;
+  }
+  if (!slides[slideIndex + step]) return;
+  slideIndex += step;
+  showSlide();
 }
 
 function clearStudentFrame() {
@@ -2173,6 +2268,7 @@ function applySlideZoom() {
   if (!els.slideImage) return;
   els.slideImage.style.setProperty("--slide-zoom", slideZoom);
   els.liveSlide.style.setProperty("--slide-zoom", slideZoom);
+  deck?.mount.style.setProperty("--slide-zoom", slideZoom);
 }
 
 function resetSlideZoom() {
@@ -2527,11 +2623,11 @@ async function syncCurrentSlideToRoom() {
   const token = ++slideSyncToken;
   const room = currentRoomId;
   const slide = slides[slideIndex];
-  const key = `${currentRoomId}:${slideIndex}:${slides.length}:${slide.name}`;
+  const key = `${currentRoomId}:${slideIndex}:${slides.length}:${slide.name}:${deck?.view.animationDone ?? 0}`;
   if (key === lastSyncedSlideKey) return;
 
   lastSyncedSlideKey = "";
-  const preview = await makeStudentSlidePreview(slide);
+  const preview = deck ? await deckPreview() : await makeStudentSlidePreview(slide);
   if (token !== slideSyncToken || currentRoomId !== room || !isTeacher) return;
 
   await roomRef().update({
