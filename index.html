@@ -89,12 +89,21 @@ body { user-select: none; }
   color: white; background: #0f1e2bf7; border: 1px solid #617386;
   border-radius: 14px; box-shadow: 0 8px 30px #0006; font-size: 13px;
 }
+#textSettings { max-height: calc(100dvh - var(--frame-bottom) - 18px); overflow: auto; }
+#textSettings small { display: block; margin-top: 6px; color: #cee7ff; }
+#textSettings [hidden] { display: none; }
+#textSettings #allText { width: 100%; margin-top: 8px; }
+.pptStage.selectText [data-scd-label] { cursor: pointer; }
+.pptStage.selectText [data-scd-label]:hover, .pptStage [data-scd-label].selectedText {
+  outline: 2px dashed #009af5; outline-offset: 2px;
+}
 #textSettings label { display: flex; gap: 8px; margin: 14px 0; align-items: center; }
 #textSettings input { width: auto; padding: 0; margin: 0; accent-color: #57b8ff; }
 #textSettings input[type=range] { min-width: 0; flex: 1; }
 #textSettings output { width: 38px; text-align: right; font-variant-numeric: tabular-nums; }
 #textSettings div { display: flex; justify-content: space-between; }
 #textSettings button { font-size: 12px; padding: 7px 11px; }
+#textSettings:not([hidden]) ~ #drawCanvas.drawing { pointer-events:none; }
 body.stickyOnly #textSettings, body.controlsOnly #textSettings { display: none; }
 #counter small { display: block; margin-top: 3px; font-size: 11px; color: #9bdcff; }
 #startGuide {
@@ -1461,9 +1470,16 @@ body.studentResizing {
 
   <section id="textSettings" hidden aria-label="スライドの文字調整">
     <strong id="adjustPage"></strong>
+    <small id="selectHint">スライド上の文字をクリックすると、その部分だけ調整できます。</small>
+    <button id="allText" hidden>ページ全体の設定に戻る</button>
     <label>文字サイズ<input id="fontPercent" type="range" min="65" max="125" value="100"><output for="fontPercent" id="fontValue"></output></label>
     <label>行間<input id="linePercent" type="range" min="75" max="150" value="100"><output for="linePercent" id="lineValue"></output></label>
     <label><input type="checkbox" id="fitText" checked> 枠に収まるよう自動縮小</label>
+    <section id="blockSettings" hidden>
+      <label>左右位置<input id="shiftX" type="range" min="-15" max="15" step="0.1" value="0"><output id="shiftXValue" for="shiftX"></output></label>
+      <label>上下位置<input id="shiftY" type="range" min="-15" max="15" step="0.1" value="0"><output id="shiftYValue" for="shiftY"></output></label>
+      <label><input type="checkbox" id="turnText"> 文字だけ180°回転</label>
+    </section>
     <div><button id="resetText">初期値に戻す</button> <button id="closeText" class="primary">閉じる</button></div>
   </section>
   <div id="danmakuLayer"></div>
@@ -1928,9 +1944,27 @@ function slideNotice(message, delay = 3500) {
 function showTextControls(open) {
   sourceEl("textSettings").hidden = !open;
   sourceEl("adjustText").setAttribute("aria-expanded", String(open));
-  if (!open) return;
-  const settings = slides[slideIndex].format;
-  sourceEl("adjustPage").textContent = "文字調整 ・ " + (slideIndex+1) + "枚目のみ";
+  deck?.mount.classList.toggle("selectText", open);
+  deck?.mount.querySelectorAll(".selectedText").forEach(node => node.classList.remove("selectedText"));
+  if (!open) {
+    if (deck) deck.selected = null;
+    return;
+  }
+  const selected = deck.selected;
+  const settings = selected?.text.blockFormat || slides[slideIndex].format;
+  sourceEl("adjustPage").textContent = (slideIndex+1) + "枚目 ・ " + (selected ? "選択した文字" : "ページ全体");
+  sourceEl("selectHint").hidden = !!selected;
+  sourceEl("blockSettings").hidden = !selected;
+  sourceEl("allText").hidden = !selected;
+  if (selected) {
+    deck.mount.querySelectorAll('[data-scd-label="' + selected.text.labelId + '"]').forEach(node => node.classList.add("selectedText"));
+    for (const axis of ["X","Y"]) {
+      const control = sourceEl("shift" + axis);
+      control.value = settings?.["shift" + axis] ?? 0;
+      sourceEl("shift" + axis + "Value").textContent = control.value + "%";
+    }
+    sourceEl("turnText").checked = !!settings?.turn;
+  }
   sourceEl("fontPercent").value = settings?.size ?? 100;
   sourceEl("linePercent").value = settings?.line ?? 100;
   sourceEl("fitText").checked = settings?.fit ?? true;
@@ -1940,7 +1974,7 @@ function showTextControls(open) {
 
 function setPageFormat(reset = false) {
   if (!deck) return;
-  const format = slides[slideIndex].format = reset ? null : {
+  const format = reset ? null : {
     size: Number(sourceEl("fontPercent").value),
     line: Number(sourceEl("linePercent").value),
     fit: sourceEl("fitText").checked
@@ -1951,7 +1985,20 @@ function setPageFormat(reset = false) {
       if (item.kind === "shape" && item.text) item.text = {...item.text, pageFormat:format};
     }
   }
-  apply(deck.view.slide.elements);
+  if (deck.selected) {
+    if (format) {
+      format.shiftX = Number(sourceEl("shiftX").value);
+      format.shiftY = Number(sourceEl("shiftY").value);
+      format.dx = format.shiftX * deck.presentation.width / 100;
+      format.dy = format.shiftY * deck.presentation.height / 100;
+      format.turn = sourceEl("turnText").checked;
+    }
+    const item = deck.selected;
+    item.text = {...item.text,blockFormat:format};
+  } else {
+    slides[slideIndex].format = format;
+    apply(deck.view.slide.elements);
+  }
   deck.view.refresh();
   lastSyncedSlideKey = "";
   updateDeck({ type:"format" });
@@ -1965,7 +2012,11 @@ function setupSources() {
   };
   sourceEl("closeText").onclick = () => showTextControls(false);
   sourceEl("resetText").onclick = () => setPageFormat(true);
-  for (const id of ["fontPercent", "linePercent", "fitText"]) {
+  sourceEl("allText").onclick = () => {
+    deck.selected = null;
+    showTextControls(true);
+  };
+  for (const id of ["fontPercent", "linePercent", "fitText", "shiftX", "shiftY", "turnText"]) {
     sourceEl(id).oninput = () => setPageFormat();
   }
   const input = sourceEl("deckInput");
@@ -2090,7 +2141,18 @@ function preparePresentation(presentation) {
         shape.text = {...shape.text, insets:safe};
       }
     }
-    pages.push({ page, name: "PowerPoint " + (page + 1) });
+    const labels = [];
+    function register(items) {
+      for (const shape of items) {
+        if (shape.kind === "group") register(shape.children);
+        if (shape.kind === "shape" && shape.text) {
+          shape.text = {...shape.text, labelId:labels.length};
+          labels.push(shape);
+        }
+      }
+    }
+    register(slide.elements);
+    pages.push({ page, labels, name: "PowerPoint " + (page + 1) });
   });
   return pages;
 }
@@ -2104,7 +2166,7 @@ async function openDeck(file) {
   let presentation, view;
   setSourceBusy(true, "PowerPointの表示機能を準備中…");
   try {
-    const { parse, Viewer, slideToPng } = await import("./powerpoint.js?v=layout-2");
+    const { parse, Viewer, slideToPng } = await import("./powerpoint.js?v=layout-3");
     if (version !== sourceVersion) return;
     setSourceBusy(true, "スライドとフォントを読み込み中…");
     presentation = await parse(await file.arrayBuffer());
@@ -2130,6 +2192,14 @@ async function openDeck(file) {
         slideNotice("非表示スライドへのリンクです。");
       }
     };
+    mount.addEventListener("click", e => {
+      if (sourceEl("textSettings").hidden) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const label = e.target.closest("[data-scd-label]");
+      deck.selected = label ? slides[slideIndex].labels[Number(label.dataset.scdLabel)] : null;
+      showTextControls(true);
+    }, true);
     mount.addEventListener("click", guardLink, true);
     mount.addEventListener("keydown", guardLink, true);
     mount.addEventListener("click", e => {
@@ -2164,6 +2234,7 @@ function updateDeck(change) {
   if (index < 0) return;
   slideIndex = index;
   if (change.type === "slide") {
+    deck.selected = null;
     resetSlideZoom();
     const first = view.slide.animations?.[0];
     if (first && ["withPrev", "afterPrev"].includes(first.trigger) && !view.animationDone && view.hasPendingAnimation) {
@@ -2195,7 +2266,7 @@ function updateDeck(change) {
   const ms = view.slide.transition?.advanceAfterMs;
   if (Number.isFinite(ms) && ms >= 0 && !view.hasPendingAnimation && index + 1 < slides.length) {
     deck.advanceTimer = setTimeout(() => {
-      if (deck?.view === view && showSlidePane && els.startGuide.hidden) nextSlide();
+      if (deck?.view === view && showSlidePane && els.startGuide.hidden && sourceEl("textSettings").hidden) nextSlide();
     }, Math.max(100, ms));
   }
 }
@@ -3897,6 +3968,7 @@ function resizeCanvas() {
 }
 
 function togglePen() {
+  showTextControls(false);
   drawingMode = !drawingMode;
   eraserMode = false;
   els.drawCanvas.classList.toggle("drawing", drawingMode);
@@ -3905,6 +3977,7 @@ function togglePen() {
 }
 
 function toggleEraser() {
+  showTextControls(false);
   drawingMode = true;
   eraserMode = !eraserMode;
   els.drawCanvas.classList.add("drawing");
