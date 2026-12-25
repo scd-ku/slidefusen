@@ -1470,11 +1470,11 @@ body.studentResizing {
 
   <section id="textSettings" hidden aria-label="スライドの文字調整">
     <strong id="adjustPage"></strong>
-    <small id="selectHint">スライド上の文字をクリックすると、その部分だけ調整できます。</small>
+    <small id="selectHint">100%で原稿の文字サイズを使用します。スライド上の文字をクリックすると、その部分だけ調整できます。</small>
     <button id="allText" hidden>ページ全体の設定に戻る</button>
     <label>文字サイズ<input id="fontPercent" type="range" min="65" max="125" value="100"><output for="fontPercent" id="fontValue"></output></label>
     <label>行間<input id="linePercent" type="range" min="75" max="150" value="100"><output for="linePercent" id="lineValue"></output></label>
-    <label><input type="checkbox" id="fitText" checked> 枠に収まるよう自動縮小</label>
+    <label><input type="checkbox" id="fitText"> 枠に収まるよう自動縮小</label>
     <section id="blockSettings" hidden>
       <label>左右位置<input id="shiftX" type="range" min="-15" max="15" step="0.1" value="0"><output id="shiftXValue" for="shiftX"></output></label>
       <label>上下位置<input id="shiftY" type="range" min="-15" max="15" step="0.1" value="0"><output id="shiftYValue" for="shiftY"></output></label>
@@ -1967,7 +1967,7 @@ function showTextControls(open) {
   }
   sourceEl("fontPercent").value = settings?.size ?? 100;
   sourceEl("linePercent").value = settings?.line ?? 100;
-  sourceEl("fitText").checked = settings?.fit ?? true;
+  sourceEl("fitText").checked = settings?.fit ?? false;
   sourceEl("fontValue").textContent = sourceEl("fontPercent").value + "%";
   sourceEl("lineValue").textContent = sourceEl("linePercent").value + "%";
 }
@@ -2110,7 +2110,10 @@ function preparePresentation(presentation) {
   const pages = [];
   const aliases = {
     "游明朝": "Yu Mincho", "游ゴシック": "Yu Gothic", "メイリオ": "Meiryo",
-    "ＭＳ 明朝": "MS Mincho", "ＭＳ ゴシック": "MS Gothic"
+    "ＭＳ 明朝": "MS Mincho", "ＭＳ ゴシック": "MS Gothic",
+    "ＭＳ Ｐゴシック": "MS PGothic", "ＭＳ Ｐ明朝": "MS PMincho",
+    "MS PGothic": "ＭＳ Ｐゴシック", "Meiryo": "メイリオ",
+    "ヒラギノ角ゴ ProN W6": "Hiragino Kaku Gothic ProN"
   };
   // 日本語の指定を優先。Windows専用の書体がないMacでは明朝とゴシックを区別する。
   const visited = new WeakSet();
@@ -2129,18 +2132,6 @@ function preparePresentation(presentation) {
   presentation.slides.forEach((slide, page) => {
     if (slide.hidden) return;
     adaptText(slide.elements);
-    // A partially off-page text box can be wider than the slide. Keep its
-    // drawing in place and fit the text inside the visible part only.
-    for (const shape of slide.elements) {
-      if (shape.kind !== "shape" || !shape.text || shape.rot || shape.text.vert) continue;
-      const {x,y,w,h} = shape;
-      const [top,right,bottom,left] = shape.text.insets;
-      const safe = [Math.max(top, -y), Math.max(right, x+w-presentation.width),
-                    Math.max(bottom, y+h-presentation.height), Math.max(left, -x)];
-      if (w-safe[1]-safe[3] >= w/2 && h-safe[0]-safe[2] >= h/2) {
-        shape.text = {...shape.text, insets:safe};
-      }
-    }
     const labels = [];
     function register(items) {
       for (const shape of items) {
@@ -2152,6 +2143,22 @@ function preparePresentation(presentation) {
       }
     }
     register(slide.elements);
+    // DrawingML pRg counts empty paragraphs too. Animate only the requested
+    // paragraph, keeping its space in the layout while it is hidden.
+    let nextBuild = -1;
+    const frames = new Map(labels.filter(item => item.id != null).map(item => [item.id,item]));
+    for (const step of slide.animations || []) {
+      const range = step.paragraphRange;
+      if (!range || range.start !== range.end) continue;
+      const body = frames.get(step.target)?.text;
+      const p = body?.paragraphs[range.start];
+      if (!p) continue;
+      const buildId = p.buildId ?? nextBuild--;
+      body.paragraphs = body.paragraphs.slice();
+      body.paragraphs[range.start] = {...p,buildId};
+      step.target = buildId;
+      delete step.paragraphRange;
+    }
     pages.push({ page, labels, name: "PowerPoint " + (page + 1) });
   });
   return pages;
@@ -2166,7 +2173,7 @@ async function openDeck(file) {
   let presentation, view;
   setSourceBusy(true, "PowerPointの表示機能を準備中…");
   try {
-    const { parse, Viewer, slideToPng } = await import("./powerpoint.js?v=layout-3");
+    const { parse, Viewer, slideToPng, scdPlayVideo } = await import("./powerpoint.js?v=layout-4");
     if (version !== sourceVersion) return;
     setSourceBusy(true, "スライドとフォントを読み込み中…");
     presentation = await parse(await file.arrayBuffer());
@@ -2203,7 +2210,17 @@ async function openDeck(file) {
     mount.addEventListener("click", guardLink, true);
     mount.addEventListener("keydown", guardLink, true);
     mount.addEventListener("click", e => {
-      if (!e.defaultPrevented && !e.target.closest("a,video,audio,[data-slide],[data-media-toggle]")) nextSlide();
+      if (e.defaultPrevented) return;
+      const button = e.target.closest("[data-scd-youtube]");
+      if (button) {
+        const mediaId = Number(button.closest("[data-el]")?.dataset.el);
+        if (view.slide.animations?.some(step => step.target === mediaId &&
+            step.mediaCommand?.action === "play" && step.clickGroup === view.animationDone)) {
+          view.playNextAnimation();
+        } else scdPlayVideo(button);
+        return;
+      }
+      if (!e.target.closest("a,video,audio,[data-slide],[data-media-toggle]")) nextSlide();
     });
     mount.addEventListener("web-ppt-playback-error", () => slideNotice("一部の効果を再生できません。「教材を変更」からPowerPointの画面を取り込めます。"));
     releaseSlides();
@@ -2233,6 +2250,12 @@ function updateDeck(change) {
   const index = slides.findIndex(s => s.page === view.index);
   if (index < 0) return;
   slideIndex = index;
+  if (change.settle) {
+    for (const button of mount.querySelectorAll("[data-scd-youtube][hidden]")) {
+      if (button.nextElementSibling?.localName === "iframe") button.nextElementSibling.remove();
+      button.hidden = false;
+    }
+  }
   if (change.type === "slide") {
     deck.selected = null;
     resetSlideZoom();
