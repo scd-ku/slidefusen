@@ -2113,7 +2113,8 @@ function preparePresentation(presentation) {
     "ＭＳ 明朝": "MS Mincho", "ＭＳ ゴシック": "MS Gothic",
     "ＭＳ Ｐゴシック": "MS PGothic", "ＭＳ Ｐ明朝": "MS PMincho",
     "MS PGothic": "ＭＳ Ｐゴシック", "Meiryo": "メイリオ",
-    "ヒラギノ角ゴ ProN W6": "Hiragino Kaku Gothic ProN"
+    "ヒラギノ角ゴ ProN W6": "Hiragino Kaku Gothic ProN",
+    "Meiryo UI": "Meiryo", "Futura Condensed": "Futura"
   };
   // 日本語の指定を優先。Windows専用の書体がないMacでは明朝とゴシックを区別する。
   const visited = new WeakSet();
@@ -2173,7 +2174,7 @@ async function openDeck(file) {
   let presentation, view;
   setSourceBusy(true, "PowerPointの表示機能を準備中…");
   try {
-    const { parse, Viewer, slideToPng, scdPlayVideo } = await import("./powerpoint.js?v=layout-4");
+    const { parse, Viewer, slideToPng, scdPlayVideo } = await import("./powerpoint.js?v=layout-5");
     if (version !== sourceVersion) return;
     setSourceBusy(true, "スライドとフォントを読み込み中…");
     presentation = await parse(await file.arrayBuffer());
