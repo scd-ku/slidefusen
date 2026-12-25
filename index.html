@@ -2174,7 +2174,7 @@ async function openDeck(file) {
   let presentation, view;
   setSourceBusy(true, "PowerPointの表示機能を準備中…");
   try {
-    const { parse, Viewer, slideToPng, scdPlayVideo } = await import("./powerpoint.js?v=layout-6");
+    const { parse, Viewer, slideToPng, scdPlayVideo } = await import("./powerpoint.js?v=layout-7");
     if (version !== sourceVersion) return;
     setSourceBusy(true, "スライドとフォントを読み込み中…");
     presentation = await parse(await file.arrayBuffer());
